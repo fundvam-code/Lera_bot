@@ -1,0 +1,607 @@
+import { DatabaseSync } from 'node:sqlite';
+import { calculate, money } from './accounting.js';
+import { forms, sections } from './menu.js';
+import { checkpointRules } from './checkpoints.js';
+
+const { BOT_TOKEN, LERA_ID, MOM_ID, DAD_ID, TIME_ZONE = 'Europe/Moscow' } = process.env;
+if (!/^\d+:[\w-]+$/.test(BOT_TOKEN ?? '')) throw new Error('Заполните BOT_TOKEN в .env.');
+const members = [[LERA_ID, 'Лера'], [MOM_ID, 'Мама'], [DAD_ID, 'Папа']].filter(([id]) => id);
+const roles = new Map(members);
+if (members.some(([id]) => !/^\d+$/.test(id)) || roles.size !== members.length) {
+  throw new Error('Telegram ID должны быть числами и не должны повторяться.');
+}
+if (roles.size < 3) console.log(`Настроено аккаунтов: ${roles.size} из 3. Остальные могут узнать свой ID командой /id.`);
+const parents = [MOM_ID, DAD_ID].filter(Boolean);
+const formatter = new Intl.DateTimeFormat('sv-SE', { timeZone: TIME_ZONE, dateStyle: 'short', timeStyle: 'short' });
+const rub = value => `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(value / 100)} ₽`;
+const today = () => formatter.format(new Date()).slice(0, 10);
+const clock = () => formatter.format(new Date()).slice(-5);
+const weekday = day => new Date(`${day}T12:00:00Z`).getUTCDay() || 7;
+const db = new DatabaseSync(process.env.BOT_DB_PATH || 'lera.sqlite');
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, day TEXT NOT NULL, label TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '', amount INTEGER NOT NULL DEFAULT 0,
+    quantity INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL, author TEXT NOT NULL,
+    reviewer TEXT, completed_day TEXT, source INTEGER UNIQUE
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS norm_per_day ON entries(day)
+    WHERE kind = 'norm' AND status IN ('pending', 'accepted');
+  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS violations (name TEXT PRIMARY KEY, amount INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL, actor TEXT NOT NULL,
+    action TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS daily_checkpoints (
+    day TEXT NOT NULL, rule TEXT NOT NULL, entry_id INTEGER NOT NULL UNIQUE,
+    PRIMARY KEY (day, rule)
+  );
+`);
+
+function ensureCheckpoints(day) {
+  for (const rule of checkpointRules(day)) {
+    if (db.prepare('SELECT 1 FROM daily_checkpoints WHERE day = ? AND rule = ?').get(day, rule.key)) continue;
+    db.exec('BEGIN');
+    try {
+      const entry = db.prepare(`INSERT INTO entries
+        (kind, day, label, body, status, author) VALUES ('checkpoint', ?, ?, ?, 'assigned', 'system') RETURNING id`)
+        .get(day, rule.label, rule.details);
+      db.prepare('INSERT INTO daily_checkpoints VALUES (?, ?, ?)').run(day, rule.key, entry.id);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+}
+
+function setting(key) {
+  return db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value;
+}
+
+function set(key, value) {
+  db.prepare('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+}
+
+function date(value) {
+  const parsed = new Date(`${value}T12:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value ?? '') || !Number.isFinite(+parsed) ||
+      parsed.toISOString().slice(0, 10) !== value) {
+    throw new Error('Укажите дату в формате ГГГГ-ММ-ДД.');
+  }
+  return value;
+}
+
+function time(value) {
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value ?? '')) throw new Error('Укажите время ЧЧ:ММ.');
+  return value;
+}
+
+function required(value, example) {
+  if (!value) throw new Error(`Пример: ${example}`);
+  return value;
+}
+
+function number(value) {
+  if (!/^[1-9]\d{0,5}$/.test(value ?? '')) throw new Error('Укажите целое положительное число.');
+  return Number(value);
+}
+
+function add(update, actor, kind, day, label, { body = '', amount = 0, quantity = 1, status = 'accepted' } = {}) {
+  return db.prepare(`INSERT INTO entries (kind, day, label, body, amount, quantity, status, author, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO NOTHING RETURNING id`)
+    .get(kind, day, label, body, amount, quantity, status, actor, update);
+}
+
+function change(entry, actor, status, allowed, note = '', completedDay = entry.completed_day) {
+  if (!allowed.includes(entry.status)) throw new Error(`Запись уже обработана: ${statusName(entry.status)}.`);
+  db.exec('BEGIN');
+  try {
+    const result = db.prepare('UPDATE entries SET status = ?, reviewer = ?, completed_day = ? WHERE id = ? AND status = ?')
+      .run(status, actor, completedDay, entry.id, entry.status);
+    if (!result.changes) throw new Error('Запись уже изменилась.');
+    db.prepare('INSERT INTO audit (entry_id, actor, action, note) VALUES (?, ?, ?, ?)')
+      .run(entry.id, actor, status, note);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function getEntry(id) {
+  const entry = db.prepare('SELECT * FROM entries WHERE id = ?').get(number(String(id)));
+  if (!entry) throw new Error('Запись не найдена.');
+  return entry;
+}
+
+function ledger() {
+  const entries = db.prepare(`SELECT kind, coalesce(completed_day, day) AS day, amount, quantity
+    FROM entries WHERE status = 'accepted' AND kind IN ('chore', 'earnings', 'violation')`).all();
+  return calculate(entries, Number(setting('threshold') ?? 100000));
+}
+
+function statusName(status) {
+  return {
+    assigned: 'назначено', pending: 'на подтверждении', accepted: 'подтверждено',
+    returned: 'на доработке', cancelled: 'отменено', violated: 'нарушено', skipped: 'сегодня не надо',
+  }[status];
+}
+
+async function api(method, payload = {}, timeout = 15_000) {
+  const response = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeout),
+  });
+  const data = await response.json();
+  if (!data.ok) throw new Error(`${method}: ${data.description}`);
+  return data.result;
+}
+
+function send(id, text, buttons) {
+  return api('sendMessage', {
+    chat_id: id,
+    text: text.slice(0, 4000),
+    ...(buttons && { reply_markup: { inline_keyboard: buttons } }),
+  });
+}
+
+const button = (text, callback_data) => ({ text, callback_data });
+
+function navigation(section) {
+  return [[button('Назад', `menu:${section}`), button('Главное меню', 'menu:main')]];
+}
+
+function menu(actor, role, section = 'main', text) {
+  const page = sections(role)[section];
+  if (!page) throw new Error('Раздел не найден.');
+  const [title, actions] = page;
+  const rows = actions.map(([label, action]) => [button(label, `${action}:${section}`)]);
+  if (section !== 'main') rows.push([button('Назад', 'menu:main'), button('Главное меню', 'menu:main')]);
+  return send(actor, text ?? title, rows);
+}
+
+function draft(actor) {
+  return JSON.parse(setting(`draft:${actor}`) ?? 'null');
+}
+
+function saveDraft(actor, data) {
+  set(`draft:${actor}`, JSON.stringify(data));
+}
+
+function previousDay(day) {
+  const value = new Date(`${day}T12:00:00Z`);
+  value.setUTCDate(value.getUTCDate() - 1);
+  return value.toISOString().slice(0, 10);
+}
+
+function fieldOptions(field, role) {
+  if (field.type === 'date') return [['Сегодня', today()], ['Вчера', previousDay(today())]];
+  if (field.type === 'quantity') return [1, 2, 3, 5, 10].map(value => [String(value), String(value)]);
+  if (field.type === 'rule') {
+    return db.prepare('SELECT name FROM violations ORDER BY name').all().map(row => [row.name, row.name]);
+  }
+  if (field.type === 'undoEntry' || field.type === 'returnEntry') {
+    const status = field.type === 'undoEntry' ? 'accepted' : 'pending';
+    const rows = db.prepare(`SELECT id, day, label FROM entries WHERE status = ?
+      AND (? = 'Папа' OR kind <> 'earnings') ORDER BY id DESC`).all(status, role);
+    return rows.map(row => [`№${row.id} · ${row.day} · ${row.label}`, String(row.id)]);
+  }
+  return field.options ?? [];
+}
+
+function askField(actor, data, error) {
+  const field = forms[data.name][data.values.length];
+  const options = fieldOptions(field, roles.get(actor));
+  const page = Math.min(data.page ?? 0, Math.max(0, Math.ceil(options.length / 8) - 1));
+  const offset = page * 8;
+  data = { ...data, page, options: options.slice(offset, offset + 8).map(([, value]) => value) };
+  saveDraft(actor, data);
+  const buttons = options.slice(offset, offset + 8).map(([label], index) =>
+    [button(label.slice(0, 60), `pick:${data.version}:${data.values.length}:${page}:${index}`)]);
+  const pagination = [];
+  if (page > 0) pagination.push(button('Предыдущие', `page:${data.version}:${data.values.length}:${page - 1}`));
+  if (offset + 8 < options.length) pagination.push(button('Следующие', `page:${data.version}:${data.values.length}:${page + 1}`));
+  if (pagination.length) buttons.push(pagination);
+  buttons.push(...navigation(data.section));
+  const hint = field.type === 'date' ? '\nДругую дату можно ввести как ГГГГ-ММ-ДД.' :
+    field.type === 'quantity' ? '\nДругое количество можно ввести числом.' : '';
+  return send(actor, `${error ? `${error}\n\n` : ''}${field.prompt}${hint}` +
+    (!options.length && ['rule', 'undoEntry', 'returnEntry'].includes(field.type) ? '\nПодходящих записей нет.' : ''), buttons);
+}
+
+function checkField(field, value) {
+  if (!value || value.length > 500) throw new Error('Введите от 1 до 500 символов.');
+  switch (field.type) {
+    case 'date': date(value); break;
+    case 'money': money(value); break;
+    case 'time': time(value); break;
+    case 'quantity':
+    case 'undoEntry':
+    case 'returnEntry': number(value); break;
+    case 'rule':
+      if (!db.prepare('SELECT name FROM violations WHERE name = ?').get(value)) throw new Error('Выберите нарушение из списка.');
+      break;
+    default:
+      if (field.options && !field.options.some(([, option]) => option === value)) throw new Error('Выберите вариант кнопкой.');
+  }
+}
+
+async function formValue(update, actor, role, data, value) {
+  try {
+    checkField(forms[data.name][data.values.length], value);
+    const next = { ...data, values: [...data.values, value], page: 0 };
+    if (next.values.length < forms[data.name].length) return askField(actor, next);
+    await command(update, actor, role, data.name, next.values);
+    saveDraft(actor, null);
+    return menu(actor, role, data.section);
+  } catch (error) {
+    return askField(actor, data, error.message);
+  }
+}
+
+async function notify(recipients, text, buttons) {
+  const results = await Promise.allSettled(recipients.filter(Boolean).map(id => send(id, text, buttons)));
+  return results.filter(result => result.status === 'rejected').length;
+}
+
+function reviewButtons(id) {
+  return [[button('Подтвердить', `ok:${id}`), button('Вернуть', `redo:${id}`)]];
+}
+
+async function submit(actor, entry) {
+  if (entry.kind !== 'chore') throw new Error('Этой кнопкой отмечаются домашние дела.');
+  change(entry, actor, 'pending', ['assigned', 'returned'], '', today());
+  const misses = await notify(parents, `Лера отметила дело №${entry.id}: ${entry.label}`, reviewButtons(entry.id));
+  return `Дело отправлено на подтверждение.${misses ? ' Не все родители получили уведомление; запись видна в /review.' : ''}`;
+}
+
+async function review(actor, entry, accepted, note = '') {
+  if (!['norm', 'checkpoint'].includes(entry.kind)) throw new Error('Эта запись не требует подтверждения.');
+  const status = accepted ? 'accepted' : 'returned';
+  change(entry, actor, status, ['pending'], note);
+  await notify([LERA_ID], `№${entry.id} · ${entry.label}: ${statusName(status)}${note ? ` — ${note}` : ''}.`);
+  return `№${entry.id}: ${statusName(status)}.`;
+}
+
+function parentOnly(role) {
+  if (role === 'Лера') throw new Error('Эта команда доступна родителям.');
+}
+
+function leraOnly(role) {
+  if (role !== 'Лера') throw new Error('Эта отметка предназначена для Леры.');
+}
+
+function normStatus(day) {
+  if (weekday(day) > 5) return 'в выходные нормы нет';
+  const norm = db.prepare("SELECT status FROM entries WHERE kind = 'norm' AND day = ? ORDER BY id DESC LIMIT 1").get(day);
+  return norm?.status === 'accepted' ? 'выполнена' : norm ? statusName(norm.status) : 'ещё не отмечена';
+}
+
+function planned(kind, day) {
+  return kind === 'школа' ? setting(`school:${weekday(day)}`) : setting(`walk:${day}`);
+}
+
+function report(day) {
+  const { balance, pocket, days } = ledger();
+  const daily = days.get(day);
+  return `${day}\nОстаток к отработке: ${rub(balance)}\nКарманные начислено: ${rub(pocket)}\n` +
+    `Норма 4 часа: ${normStatus(day)}\n` +
+    `Нарушения за день: ${rub(daily?.penalties ?? 0)}; отменено начислений: ${rub(daily?.cancelled ?? 0)}.`;
+}
+
+async function markNorm(update, actor) {
+  const day = today();
+  if (weekday(day) > 5) throw new Error('В выходные нормы по работе асессором нет.');
+  const existing = db.prepare("SELECT id FROM entries WHERE kind = 'norm' AND day = ? AND status IN ('pending','accepted')").get(day);
+  if (existing) throw new Error('Отметка за сегодня уже есть.');
+  const entry = add(update, actor, 'norm', day, '4 часа работы асессором до 23:00', { status: 'pending' });
+  if (!entry) return 'Отметка уже записана.';
+  await notify(parents, `Лера отметила выполнение нормы за ${day}.`, reviewButtons(entry.id));
+  return 'Отметка отправлена на подтверждение.';
+}
+
+function help(role) {
+  const common = '/start — сводка и кнопки\n/history — последние записи\n/stats [с даты | по дату] — статистика';
+  if (role === 'Лера') return `${common}\n/norm — 4 часа выполнены\n/home школа или прогулка — я дома\n/late школа | 18:30 — задерживаюсь`;
+  return `${common}\n/review — записи на подтверждение\n` +
+    '/rule НАЗВАНИЕ | СУММА — добавить или изменить вид нарушения\n/rules — список нарушений\n' +
+    '/violation ДАТА | НАЗВАНИЕ | КОЛИЧЕСТВО\n/threshold СУММА — дневной порог\n' +
+    '/school НОМЕР_ДНЯ | ВРЕМЯ (1 — понедельник)\n/walk ДАТА | ВРЕМЯ\n' +
+    '/return НОМЕР | КОММЕНТАРИЙ\n/undo НОМЕР | ПРИЧИНА' +
+    (role === 'Папа' ? '\n/earn ДАТА | СУММА — заработок из кабинета' : '');
+}
+
+async function command(update, actor, role, name, input) {
+  const [a, b, c, d] = Array.isArray(input) ? input : input.split('|').map(value => value.trim());
+  const day = today();
+  switch (name) {
+    case 'start':
+      return menu(actor, role, 'main', report(day));
+    case 'normStatus':
+      return send(actor, `Норма 4 часа: ${normStatus(day)}.`);
+    case 'checkpoints': {
+      const selected = a === 'yesterday' ? previousDay(day) : day;
+      ensureCheckpoints(selected);
+      const entries = db.prepare(`SELECT entries.* FROM entries JOIN daily_checkpoints ON entries.id = daily_checkpoints.entry_id
+        WHERE daily_checkpoints.day = ? ORDER BY entries.id`).all(selected);
+      await send(actor, `Чекпойнты за ${selected}. Нет отметки — не значит нарушение.`);
+      if (weekday(selected) <= 5) {
+        await send(actor, `Асессор: не менее 4 часов, закончить до 23:00 · ${normStatus(selected)}` +
+          (role === 'Лера' && selected === day ? '\nОтметьте выполнение в разделе «Работа асессором».' : ''));
+      }
+      for (const entry of entries) {
+        const buttons = [];
+        const nightRule = entry.label === 'Не разговаривать по телефону после 00:00';
+        if (['assigned', 'returned'].includes(entry.status) && (selected === day || role !== 'Лера') &&
+            (!nightRule || (role !== 'Лера' && selected < day))) {
+          buttons.push([button('Выполнено', `checkpoint:${entry.id}`)]);
+        } else if (role !== 'Лера' && entry.status === 'pending') {
+          buttons.push(...reviewButtons(entry.id));
+        }
+        if (role !== 'Лера' && ['assigned', 'returned', 'pending'].includes(entry.status)) {
+          buttons.push([button('Нарушено', `cpbad:${entry.id}`), button('Сегодня не надо', `cpskip:${entry.id}`)]);
+        }
+        if (role !== 'Лера' && ['violated', 'skipped'].includes(entry.status)) {
+          buttons.push([button('Исправить отметку', `cpreset:${entry.id}`)]);
+        }
+        await send(actor, `№${entry.id} · ${entry.label}\n${entry.body}\n${statusName(entry.status)}`, buttons.length ? buttons : undefined);
+      }
+      return;
+    }
+    case 'schedule':
+      return send(actor, `Возвращение сегодня\nИз школы: ${planned('школа', day) ?? 'не задано'}\nС прогулки: ${planned('прогулка', day) ?? 'не задано'}`);
+    case 'arrivals': {
+      parentOnly(role);
+      const rows = db.prepare("SELECT day, label FROM entries WHERE kind = 'arrival' AND status = 'accepted' ORDER BY id DESC LIMIT 15").all();
+      return send(actor, rows.map(row => `${row.day} · ${row.label}`).join('\n') || 'Отметок пока нет.');
+    }
+    case 'help':
+      return send(actor, help(role));
+    case 'tasks': {
+      return send(actor, 'Денежные домашние задания отключены. Ежедневные обязанности находятся в разделе «Ежедневные чекпойнты».');
+    }
+    case 'review': {
+      parentOnly(role);
+      const filter = ['chore', 'norm', 'checkpoint'].includes(a) ? a : '';
+      const pending = db.prepare(`SELECT * FROM entries WHERE status = 'pending' AND kind <> 'chore' AND (? = '' OR kind = ?)
+        ORDER BY id LIMIT 15`).all(filter, filter);
+      if (!pending.length) return send(actor, 'Нет записей на подтверждение.');
+      for (const entry of pending) {
+        await send(actor, `№${entry.id} · ${entry.completed_day ?? entry.day} · ${entry.label}\n${entry.body}`, reviewButtons(entry.id));
+      }
+      return;
+    }
+    case 'norm':
+      leraOnly(role);
+      return send(actor, await markNorm(update, actor));
+    case 'task': {
+      parentOnly(role);
+      return send(actor, 'Денежные домашние задания отключены.');
+    }
+    case 'earn': {
+      if (role !== 'Папа') throw new Error('Заработок вносит папа.');
+      if (date(a) > day) throw new Error('Дата заработка не может быть в будущем.');
+      const entry = add(update, actor, 'earnings', a, 'Заработок асессором', { amount: money(b) });
+      return send(actor, entry ? `Запись №${entry.id} сохранена.\n${report(a)}` : 'Запись уже сохранена.');
+    }
+    case 'rule':
+      parentOnly(role);
+      db.prepare('INSERT INTO violations VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET amount = excluded.amount')
+        .run(required(a, '/rule НАЗВАНИЕ | СУММА').toLowerCase(), money(b));
+      return send(actor, `Настройка сохранена: ${a} — ${rub(money(b))} за случай.`);
+    case 'rules': {
+      parentOnly(role);
+      const rules = db.prepare('SELECT * FROM violations ORDER BY name').all();
+      return send(actor, `Порог: ${rub(Number(setting('threshold') ?? 100000))}\n` +
+        (rules.map(rule => `${rule.name}: ${rub(rule.amount)}`).join('\n') || 'Список пуст. Добавьте вид через /rule.'));
+    }
+    case 'violation': {
+      parentOnly(role);
+      if (date(a) > day) throw new Error('Дата нарушения не может быть в будущем.');
+      const rule = db.prepare('SELECT * FROM violations WHERE name = ?').get((b ?? '').toLowerCase());
+      if (!rule) throw new Error('Вид нарушения не найден. Посмотрите /rules.');
+      const quantity = number(c);
+      const entry = add(update, actor, 'violation', a, rule.name, { amount: rule.amount, quantity });
+      return send(actor, entry ? `№${entry.id}: ${rule.name} × ${quantity} = ${rub(rule.amount * quantity)}.\n${report(a)}` : 'Запись уже сохранена.');
+    }
+    case 'threshold':
+      parentOnly(role);
+      set('threshold', String(money(a)));
+      return send(actor, `Порог: ${rub(money(a))}. Итоги пересчитаны по новому порогу.`);
+    case 'school':
+      parentOnly(role);
+      if (!/^[1-7]$/.test(a)) throw new Error('День: от 1 (понедельник) до 7 (воскресенье).');
+      set(`school:${a}`, time(b));
+      return send(actor, 'Время возвращения из школы сохранено.');
+    case 'walk':
+      parentOnly(role);
+      set(`walk:${date(a)}`, time(b));
+      return send(actor, 'Время возвращения с прогулки сохранено.');
+    case 'home':
+    case 'late': {
+      leraOnly(role);
+      if (!['школа', 'прогулка'].includes(a)) throw new Error('Укажите «школа» или «прогулка».');
+      const expected = planned(a, day);
+      const actual = name === 'home' ? clock() : time(b);
+      const text = `${a}: ${name === 'home' ? 'Лера дома в' : 'Лера задерживается до'} ${actual}` +
+        (expected ? ` (договорились на ${expected})` : '');
+      const entry = add(update, actor, 'arrival', day, text);
+      if (!entry) return;
+      const misses = await notify(parents, text);
+      return send(actor, misses ? 'Отметка записана. Не все родители получили уведомление.' : 'Отметка записана и отправлена родителям.');
+    }
+    case 'return':
+      parentOnly(role);
+      return send(actor, await review(actor, getEntry(a), false, required(b, '/return НОМЕР | КОММЕНТАРИЙ')));
+    case 'undo': {
+      parentOnly(role);
+      const entry = getEntry(a);
+      if (entry.kind === 'earnings' && role !== 'Папа') throw new Error('Заработок исправляет папа.');
+      change(entry, actor, 'cancelled', ['accepted'], required(b, '/undo НОМЕР | ПРИЧИНА'));
+      return send(actor, `№${entry.id} отменена. Итоги пересчитаны.`);
+    }
+    case 'history': {
+      const rows = db.prepare(`SELECT entries.*, (SELECT note FROM audit WHERE entry_id = entries.id
+        ORDER BY id DESC LIMIT 1) AS note FROM entries ORDER BY id DESC LIMIT 15`).all();
+      return send(actor, rows.map(row => {
+        const amount = row.amount ? ` · ${rub(row.amount * row.quantity)}` : '';
+        const reviewer = row.reviewer ? ` (${roles.get(row.reviewer)})` : '';
+        return `№${row.id} · ${row.day} · ${row.label}${amount} · ${statusName(row.status)}${reviewer}${row.note ? `: ${row.note}` : ''}`;
+      }).join('\n') || 'История пока пуста.');
+    }
+    case 'stats': {
+      const from = a ? date(a) : `${day.slice(0, 7)}-01`;
+      const to = b ? date(b) : day;
+      if (from > to) throw new Error('Начало периода не может быть позже конца.');
+      const kinds = db.prepare(`SELECT label, sum(quantity) AS quantity, sum(quantity * amount) AS amount
+        FROM entries WHERE kind = 'violation' AND status = 'accepted' AND day BETWEEN ? AND ?
+        GROUP BY label ORDER BY label`).all(from, to);
+      const days = [...ledger().days].filter(([key, result]) => key >= from && key <= to && (result.penalties || result.cancelled)).sort();
+      return send(actor, `${from} — ${to}\n` +
+        (kinds.map(row => `${row.label}: ${row.quantity} · ${rub(row.amount)}`).join('\n') || 'Нарушений нет.') +
+        `\nВсего прибавлено: ${rub(kinds.reduce((total, row) => total + row.amount, 0))}` +
+        `\nВсего отменено начислений: ${rub(days.reduce((total, [, row]) => total + row.cancelled, 0))}` +
+        days.map(([key, row]) => `\n${key}: +${rub(row.penalties)} к остатку; отменено ${rub(row.cancelled)}`).join(''));
+    }
+    default:
+      return send(actor, 'Команды бота: /help');
+  }
+}
+
+async function handle(update) {
+  const callback = update.callback_query;
+  const message = callback?.message ?? update.message;
+  if (message?.chat?.type !== 'private') return;
+  const actor = String((callback ?? message).from.id);
+  const role = roles.get(actor);
+  const match = /^\/(\w+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(message.text ?? '');
+  if (!callback && match?.[1] === 'id') return send(actor, `Ваш Telegram ID: ${actor}`);
+  if (!role) {
+    if (callback) return api('answerCallbackQuery', { callback_query_id: callback.id });
+    return send(actor, 'У вас нет доступа к семейному боту. Чтобы узнать свой ID, отправьте /id.');
+  }
+  try {
+    if (!callback) {
+      if (match) {
+        saveDraft(actor, null);
+        return await command(update.update_id, actor, role, match[1], match[2]?.trim() ?? '');
+      }
+      const pending = draft(actor);
+      if (pending && message.text) return await formValue(update.update_id, actor, role, pending, message.text.trim());
+      return await menu(actor, role);
+    }
+    await api('answerCallbackQuery', { callback_query_id: callback.id });
+    const [action, value, ...parts] = (callback.data ?? '').split(':');
+    if (action === 'menu') {
+      saveDraft(actor, null);
+      return await menu(actor, role, value);
+    }
+    if (action === 'form' || action === 'view') {
+      const section = parts.at(-1);
+      const allowed = sections(role)[section]?.[1].some(([, key]) =>
+        key === [action, value, ...parts.slice(0, -1)].join(':'));
+      if (!allowed) throw new Error('Действие недоступно.');
+      saveDraft(actor, null);
+      if (action === 'form') {
+        if (value === 'violation' && !fieldOptions({ type: 'rule' }).length) {
+          return await send(actor, 'Сначала добавьте вид нарушения.', [
+            [button('Добавить вид', 'form:rule:violations')], ...navigation(section),
+          ]);
+        }
+        return await askField(actor, { name: value, section, version: update.update_id, values: [] });
+      }
+      await command(update.update_id, actor, role, value, parts.slice(0, -1));
+      if (value !== 'start') return await menu(actor, role, section);
+      return;
+    }
+    if (action === 'pick' || action === 'page') {
+      const data = draft(actor);
+      if (!data || Number(value) !== data.version || Number(parts[0]) !== data.values.length) {
+        throw new Error('Эта кнопка устарела. Используйте последнее сообщение бота.');
+      }
+      if (action === 'page') return await askField(actor, { ...data, page: Number(parts[1]) });
+      const choice = Number(parts[1]) === data.page ? data.options[Number(parts[2])] : undefined;
+      if (choice === undefined) throw new Error('Выберите вариант в последнем сообщении бота.');
+      return await formValue(update.update_id, actor, role, data, choice);
+    }
+    if (action === 'done') {
+      return await send(actor, 'Денежные домашние задания отключены.');
+    }
+    if (action === 'checkpoint') {
+      const entry = getEntry(value);
+      if (entry.kind !== 'checkpoint' || entry.day > today() || (role === 'Лера' && entry.day !== today())) {
+        throw new Error('Эта отметка недоступна.');
+      }
+      if (entry.label === 'Не разговаривать по телефону после 00:00' && (role === 'Лера' || entry.day >= today())) {
+        throw new Error('Ночное правило родитель может отметить на следующий день.');
+      }
+      const status = role === 'Лера' ? 'pending' : 'accepted';
+      change(entry, actor, status, ['assigned', 'returned'], '', entry.day);
+      if (role === 'Лера') {
+        await notify(parents, `Лера отметила чекпойнт за ${entry.day}: ${entry.label}`, reviewButtons(entry.id));
+      } else {
+        await notify([LERA_ID], `Родитель подтвердил чекпойнт за ${entry.day}: ${entry.label}.`);
+      }
+      return await send(actor, `№${entry.id}: ${statusName(status)}.`);
+    }
+    if (['cpbad', 'cpskip', 'cpreset'].includes(action)) {
+      parentOnly(role);
+      const entry = getEntry(value);
+      if (entry.kind !== 'checkpoint' || entry.day > today()) throw new Error('Эта отметка недоступна.');
+      const status = action === 'cpbad' ? 'violated' : action === 'cpskip' ? 'skipped' : 'assigned';
+      const allowed = action === 'cpreset' ? ['violated', 'skipped'] : ['assigned', 'returned', 'pending'];
+      change(entry, actor, status, allowed);
+      if (status !== 'assigned') await notify([LERA_ID], `Чекпойнт за ${entry.day}: ${entry.label} — ${statusName(status)}.`);
+      return await send(actor, `№${entry.id}: ${statusName(status)}.` +
+        (status === 'violated' ? ' Денежное нарушение при необходимости добавляется отдельно в разделе «Нарушения».' : ''));
+    }
+    if (action === 'ok' || action === 'redo') {
+      parentOnly(role);
+      const entry = getEntry(value);
+      if (entry.kind === 'chore') throw new Error('Денежные домашние задания отключены.');
+      return await send(actor, await review(actor, entry, action === 'ok'));
+    }
+    if (['norm', 'home', 'review', 'rules', 'tasks', 'help'].includes(action)) {
+      return await command(update.update_id, actor, role, action, value ?? '');
+    }
+  } catch (error) {
+    await send(actor, error.message);
+  }
+}
+
+async function main() {
+  const bot = await api('getMe');
+  const webhook = await api('getWebhookInfo');
+  if (webhook.url) throw new Error('У бота уже настроен webhook. Локальный запуск остановлен.');
+  console.log(`Запущен @${bot.username}.`);
+  let offset = Number(setting('update_offset') ?? 0);
+  for (;;) {
+    try {
+      ensureCheckpoints(today());
+      const updates = await api('getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query'] }, 35_000);
+      for (const update of updates) {
+        try {
+          await handle(update);
+        } catch (error) {
+          console.error(error.message);
+        }
+        offset = update.update_id + 1;
+        set('update_offset', String(offset));
+      }
+    } catch (error) {
+      if (error.message.includes('Conflict')) throw error;
+      console.error(`Связь с Telegram: ${error.message}`);
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
+}
+
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

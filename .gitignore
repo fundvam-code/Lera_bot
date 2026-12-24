@@ -1,0 +1,5 @@
+.env
+.tgcloud/
+/data/
+*.sqlite*
+node_modules/
