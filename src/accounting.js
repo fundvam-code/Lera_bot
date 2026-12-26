@@ -8,11 +8,12 @@ export function calculate(entries, threshold) {
   const days = new Map();
   for (const entry of entries) {
     if (!days.has(entry.day)) {
-      days.set(entry.day, { penalties: 0, credit: 0, pocket: 0, cancelled: 0, applied: 0 });
+      days.set(entry.day, { penalties: 0, credit: 0, pocket: 0, reward: 0, cancelled: 0, applied: 0 });
     }
     const day = days.get(entry.day);
     if (entry.kind === 'violation') day.penalties += entry.amount * entry.quantity;
     if (entry.kind === 'chore') day.credit += Math.round(entry.amount / 2);
+    if (entry.kind === 'reward') day.reward += entry.amount * (entry.quantity ?? 1);
     if (entry.kind === 'earnings') {
       const pocket = Math.round(entry.amount * 30 / 100);
       day.pocket += pocket;
@@ -31,6 +32,7 @@ export function calculate(entries, threshold) {
       balance -= day.applied;
       pocket += day.pocket;
     }
+    balance = Math.max(0, balance - day.reward);
   }
   return { balance, pocket, days };
 }

@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { calculate, money } from './accounting.js';
 import { forms, sections } from './menu.js';
-import { checkpointRules } from './checkpoints.js';
+import { checkpointRules, DOG_RULES, DOG_ON_TIME, DOG_LATE, DOG_VIOLATION } from './checkpoints.js';
 
 const { BOT_TOKEN, LERA_ID, MOM_ID, DAD_ID, TIME_ZONE = 'Europe/Moscow' } = process.env;
 if (!/^\d+:[\w-]+$/.test(BOT_TOKEN ?? '')) throw new Error('Заполните BOT_TOKEN в .env.');
@@ -42,7 +42,12 @@ db.exec(`
 
 function ensureCheckpoints(day) {
   for (const rule of checkpointRules(day)) {
-    if (db.prepare('SELECT 1 FROM daily_checkpoints WHERE day = ? AND rule = ?').get(day, rule.key)) continue;
+    const existing = db.prepare('SELECT entry_id FROM daily_checkpoints WHERE day = ? AND rule = ?').get(day, rule.key);
+    if (existing) {
+      db.prepare(`UPDATE entries SET label = ?, body = ? WHERE id = ? AND kind = 'checkpoint'
+        AND (label <> ? OR body <> ?)`).run(rule.label, rule.details, existing.entry_id, rule.label, rule.details);
+      continue;
+    }
     db.exec('BEGIN');
     try {
       const entry = db.prepare(`INSERT INTO entries
@@ -117,16 +122,41 @@ function getEntry(id) {
   return entry;
 }
 
+function checkpointRule(entryId) {
+  return db.prepare('SELECT rule FROM daily_checkpoints WHERE entry_id = ?').get(entryId)?.rule;
+}
+
+function isDogCheckpoint(entry) {
+  return entry.kind === 'checkpoint' && DOG_RULES.has(checkpointRule(entry.id));
+}
+
+function checkpointStatusName(entry, rule = checkpointRule(entry.id)) {
+  if (entry.kind === 'checkpoint' && DOG_RULES.has(rule)) {
+    if (entry.status === 'accepted') return 'выполнено вовремя (−200 ₽ к остатку)';
+    if (entry.status === 'late') return 'выполнено с опозданием (−100 ₽ к остатку)';
+    if (entry.status === 'violated') return 'нарушено (+500 ₽ к остатку)';
+  }
+  return statusName(entry.status);
+}
+
 function ledger() {
-  const entries = db.prepare(`SELECT kind, coalesce(completed_day, day) AS day, amount, quantity
+  const regular = db.prepare(`SELECT kind, coalesce(completed_day, day) AS day, amount, quantity
     FROM entries WHERE status = 'accepted' AND kind IN ('chore', 'earnings', 'violation')`).all();
-  return calculate(entries, Number(setting('threshold') ?? 100000));
+  const dogEntries = db.prepare(`SELECT entries.day, entries.status
+    FROM entries INNER JOIN daily_checkpoints ON daily_checkpoints.entry_id = entries.id
+    WHERE daily_checkpoints.rule IN ('dog', 'dog_morning')
+      AND entries.status IN ('accepted', 'late', 'violated')`).all();
+  const dogEffects = dogEntries.map(row => row.status === 'violated'
+    ? { kind: 'violation', day: row.day, amount: DOG_VIOLATION, quantity: 1 }
+    : { kind: 'reward', day: row.day, amount: row.status === 'accepted' ? DOG_ON_TIME : DOG_LATE, quantity: 1 });
+  return calculate([...regular, ...dogEffects], Number(setting('threshold') ?? 100000));
 }
 
 function statusName(status) {
   return {
     assigned: 'назначено', pending: 'на подтверждении', accepted: 'подтверждено',
-    returned: 'на доработке', cancelled: 'отменено', violated: 'нарушено', skipped: 'сегодня не надо',
+    returned: 'на доработке', cancelled: 'отменено', violated: 'нарушено',
+    skipped: 'сегодня не надо', late: 'выполнено с опозданием',
   }[status];
 }
 
@@ -249,7 +279,11 @@ async function notify(recipients, text, buttons) {
   return results.filter(result => result.status === 'rejected').length;
 }
 
-function reviewButtons(id) {
+function reviewButtons(id, dog = false) {
+  if (dog) return [
+    [button('Подтвердить', `ok:${id}`), button('Выполнено с опозданием', `cplate:${id}`)],
+    [button('Вернуть', `redo:${id}`)],
+  ];
   return [[button('Подтвердить', `ok:${id}`), button('Вернуть', `redo:${id}`)]];
 }
 
@@ -264,8 +298,11 @@ async function review(actor, entry, accepted, note = '') {
   if (!['norm', 'checkpoint'].includes(entry.kind)) throw new Error('Эта запись не требует подтверждения.');
   const status = accepted ? 'accepted' : 'returned';
   change(entry, actor, status, ['pending'], note);
-  await notify([LERA_ID], `№${entry.id} · ${entry.label}: ${statusName(status)}${note ? ` — ${note}` : ''}.`);
-  return `№${entry.id}: ${statusName(status)}.`;
+  const dog = accepted && isDogCheckpoint(entry);
+  const label = dog ? 'выполнено вовремя' : statusName(status);
+  await notify([LERA_ID], `№${entry.id} · ${entry.label}: ${label}${note ? ` — ${note}` : ''}.` +
+    (dog ? ' −200 ₽ к остатку.' : ''));
+  return `№${entry.id}: ${label}.${dog ? ` −200 ₽ к остатку. Сейчас остаток: ${rub(ledger().balance)}.` : ''}`;
 }
 
 function parentOnly(role) {
@@ -336,20 +373,23 @@ async function command(update, actor, role, name, input) {
       }
       for (const entry of entries) {
         const buttons = [];
-        const nightRule = entry.label === 'Не разговаривать по телефону после 00:00';
+        const rule = checkpointRule(entry.id);
+        const dog = DOG_RULES.has(rule);
+        const nightRule = rule === 'phone';
         if (['assigned', 'returned'].includes(entry.status) && (selected === day || role !== 'Лера') &&
             (!nightRule || (role !== 'Лера' && selected < day))) {
           buttons.push([button('Выполнено', `checkpoint:${entry.id}`)]);
+          if (role !== 'Лера' && dog) buttons.push([button('Выполнено с опозданием', `cplate:${entry.id}`)]);
         } else if (role !== 'Лера' && entry.status === 'pending') {
-          buttons.push(...reviewButtons(entry.id));
+          buttons.push(...reviewButtons(entry.id, dog));
         }
         if (role !== 'Лера' && ['assigned', 'returned', 'pending'].includes(entry.status)) {
           buttons.push([button('Нарушено', `cpbad:${entry.id}`), button('Сегодня не надо', `cpskip:${entry.id}`)]);
         }
-        if (role !== 'Лера' && ['violated', 'skipped'].includes(entry.status)) {
+        if (role !== 'Лера' && ['accepted', 'late', 'violated', 'skipped'].includes(entry.status)) {
           buttons.push([button('Исправить отметку', `cpreset:${entry.id}`)]);
         }
-        await send(actor, `№${entry.id} · ${entry.label}\n${entry.body}\n${statusName(entry.status)}`, buttons.length ? buttons : undefined);
+        await send(actor, `№${entry.id} · ${entry.label}\n${entry.body}\n${checkpointStatusName(entry, rule)}`, buttons.length ? buttons : undefined);
       }
       return;
     }
@@ -372,7 +412,8 @@ async function command(update, actor, role, name, input) {
         ORDER BY id LIMIT 15`).all(filter, filter);
       if (!pending.length) return send(actor, 'Нет записей на подтверждение.');
       for (const entry of pending) {
-        await send(actor, `№${entry.id} · ${entry.completed_day ?? entry.day} · ${entry.label}\n${entry.body}`, reviewButtons(entry.id));
+        await send(actor, `№${entry.id} · ${entry.completed_day ?? entry.day} · ${entry.label}\n${entry.body}`,
+          reviewButtons(entry.id, isDogCheckpoint(entry)));
       }
       return;
     }
@@ -446,21 +487,35 @@ async function command(update, actor, role, name, input) {
       return send(actor, `№${entry.id} отменена. Итоги пересчитаны.`);
     }
     case 'history': {
-      const rows = db.prepare(`SELECT entries.*, (SELECT note FROM audit WHERE entry_id = entries.id
-        ORDER BY id DESC LIMIT 1) AS note FROM entries ORDER BY id DESC LIMIT 15`).all();
+      const rows = db.prepare(`SELECT entries.*, (SELECT rule FROM daily_checkpoints WHERE entry_id = entries.id) AS rule,
+        (SELECT note FROM audit WHERE entry_id = entries.id ORDER BY id DESC LIMIT 1) AS note
+        FROM entries ORDER BY id DESC LIMIT 15`).all();
       return send(actor, rows.map(row => {
         const amount = row.amount ? ` · ${rub(row.amount * row.quantity)}` : '';
         const reviewer = row.reviewer ? ` (${roles.get(row.reviewer)})` : '';
-        return `№${row.id} · ${row.day} · ${row.label}${amount} · ${statusName(row.status)}${reviewer}${row.note ? `: ${row.note}` : ''}`;
+        const status = row.kind === 'checkpoint' ? checkpointStatusName(row, row.rule) : statusName(row.status);
+        return `№${row.id} · ${row.day} · ${row.label}${amount} · ${status}${reviewer}${row.note ? `: ${row.note}` : ''}`;
       }).join('\n') || 'История пока пуста.');
     }
     case 'stats': {
       const from = a ? date(a) : `${day.slice(0, 7)}-01`;
       const to = b ? date(b) : day;
       if (from > to) throw new Error('Начало периода не может быть позже конца.');
-      const kinds = db.prepare(`SELECT label, sum(quantity) AS quantity, sum(quantity * amount) AS amount
+      const regular = db.prepare(`SELECT label, sum(quantity) AS quantity, sum(quantity * amount) AS amount
         FROM entries WHERE kind = 'violation' AND status = 'accepted' AND day BETWEEN ? AND ?
-        GROUP BY label ORDER BY label`).all(from, to);
+        GROUP BY label`).all(from, to);
+      const dog = db.prepare(`SELECT entries.label, count(*) AS quantity, count(*) * ? AS amount
+        FROM entries INNER JOIN daily_checkpoints ON daily_checkpoints.entry_id = entries.id
+        WHERE daily_checkpoints.rule IN ('dog', 'dog_morning') AND entries.status = 'violated'
+          AND entries.day BETWEEN ? AND ? GROUP BY entries.label`).all(DOG_VIOLATION, from, to);
+      const byLabel = new Map();
+      for (const row of [...regular, ...dog]) {
+        const item = byLabel.get(row.label) ?? { label: row.label, quantity: 0, amount: 0 };
+        item.quantity += row.quantity;
+        item.amount += row.amount;
+        byLabel.set(row.label, item);
+      }
+      const kinds = [...byLabel.values()].sort((left, right) => left.label.localeCompare(right.label, 'ru'));
       const days = [...ledger().days].filter(([key, result]) => key >= from && key <= to && (result.penalties || result.cancelled)).sort();
       return send(actor, `${from} — ${to}\n` +
         (kinds.map(row => `${row.label}: ${row.quantity} · ${rub(row.amount)}`).join('\n') || 'Нарушений нет.') +
@@ -537,28 +592,61 @@ async function handle(update) {
       if (entry.kind !== 'checkpoint' || entry.day > today() || (role === 'Лера' && entry.day !== today())) {
         throw new Error('Эта отметка недоступна.');
       }
-      if (entry.label === 'Не разговаривать по телефону после 00:00' && (role === 'Лера' || entry.day >= today())) {
+      const rule = checkpointRule(entry.id);
+      if (rule === 'phone' && (role === 'Лера' || entry.day >= today())) {
         throw new Error('Ночное правило родитель может отметить на следующий день.');
       }
+      const dog = DOG_RULES.has(rule);
       const status = role === 'Лера' ? 'pending' : 'accepted';
       change(entry, actor, status, ['assigned', 'returned'], '', entry.day);
       if (role === 'Лера') {
-        await notify(parents, `Лера отметила чекпойнт за ${entry.day}: ${entry.label}`, reviewButtons(entry.id));
-      } else {
-        await notify([LERA_ID], `Родитель подтвердил чекпойнт за ${entry.day}: ${entry.label}.`);
+        await notify(parents, `Лера отметила чекпойнт за ${entry.day}: ${entry.label}`,
+          reviewButtons(entry.id, dog));
+        return await send(actor, `№${entry.id}: ${statusName(status)}.`);
       }
-      return await send(actor, `№${entry.id}: ${statusName(status)}.`);
+      const label = dog ? 'выполнено вовремя' : 'подтверждено';
+      await notify([LERA_ID], `Родитель подтвердил чекпойнт за ${entry.day}: ${entry.label} — ${label}.` +
+        (dog ? ' −200 ₽ к остатку.' : ''));
+      return await send(actor, `№${entry.id}: ${label}.` +
+        (dog ? ` −200 ₽ к остатку. Сейчас остаток: ${rub(ledger().balance)}.` : ''));
+    }
+    if (action === 'cplate') {
+      parentOnly(role);
+      const entry = getEntry(value);
+      if (entry.kind !== 'checkpoint' || !isDogCheckpoint(entry)) {
+        throw new Error('Отметка «Выполнено с опозданием» доступна только для выгула собак.');
+      }
+      if (entry.day > today()) throw new Error('Эта отметка недоступна.');
+      change(entry, actor, 'late', ['assigned', 'returned', 'pending'], '', entry.day);
+      await notify([LERA_ID], `Выгул собак за ${entry.day}: выполнено с опозданием. −100 ₽ к остатку.`);
+      return await send(actor, `№${entry.id}: выполнено с опозданием. −100 ₽ к остатку. Сейчас остаток: ${rub(ledger().balance)}.`);
     }
     if (['cpbad', 'cpskip', 'cpreset'].includes(action)) {
       parentOnly(role);
       const entry = getEntry(value);
       if (entry.kind !== 'checkpoint' || entry.day > today()) throw new Error('Эта отметка недоступна.');
+      const rule = checkpointRule(entry.id);
+      const dog = DOG_RULES.has(rule);
       const status = action === 'cpbad' ? 'violated' : action === 'cpskip' ? 'skipped' : 'assigned';
-      const allowed = action === 'cpreset' ? ['violated', 'skipped'] : ['assigned', 'returned', 'pending'];
+      const allowed = action === 'cpreset'
+        ? ['accepted', 'late', 'violated', 'skipped']
+        : ['assigned', 'returned', 'pending'];
       change(entry, actor, status, allowed);
-      if (status !== 'assigned') await notify([LERA_ID], `Чекпойнт за ${entry.day}: ${entry.label} — ${statusName(status)}.`);
-      return await send(actor, `№${entry.id}: ${statusName(status)}.` +
-        (status === 'violated' ? ' Денежное нарушение при необходимости добавляется отдельно в разделе «Нарушения».' : ''));
+      if (status === 'assigned') {
+        await notify([LERA_ID], `Родитель исправил отметку чекпойнта за ${entry.day}: ${entry.label}. Снова ожидает выполнения.`);
+      } else {
+        const text = checkpointStatusName({ ...entry, status }, rule);
+        await notify([LERA_ID], `Чекпойнт за ${entry.day}: ${entry.label} — ${text}.`);
+      }
+      let response = `№${entry.id}: ${status === 'assigned' ? 'отметка сброшена' : checkpointStatusName({ ...entry, status }, rule)}.`;
+      if (action === 'cpreset') {
+        response += ` Денежная корректировка отменена. Сейчас остаток: ${rub(ledger().balance)}.`;
+      } else if (dog && action === 'cpbad') {
+        response += ` Сейчас остаток: ${rub(ledger().balance)}.`;
+      } else if (action === 'cpbad') {
+        response += ' Денежное нарушение при необходимости добавляется отдельно в разделе «Нарушения».';
+      }
+      return await send(actor, response);
     }
     if (action === 'ok' || action === 'redo') {
       parentOnly(role);
