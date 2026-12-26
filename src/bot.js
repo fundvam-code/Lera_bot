@@ -12,6 +12,7 @@ if (members.some(([id]) => !/^\d+$/.test(id)) || roles.size !== members.length) 
 }
 if (roles.size < 3) console.log(`Настроено аккаунтов: ${roles.size} из 3. Остальные могут узнать свой ID командой /id.`);
 const parents = [MOM_ID, DAD_ID].filter(Boolean);
+const family = [LERA_ID, ...parents];
 const formatter = new Intl.DateTimeFormat('sv-SE', { timeZone: TIME_ZONE, dateStyle: 'short', timeStyle: 'short' });
 const rub = value => `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(value / 100)} ₽`;
 const today = () => formatter.format(new Date()).slice(0, 10);
@@ -294,15 +295,26 @@ async function submit(actor, entry) {
   return `Дело отправлено на подтверждение.${misses ? ' Не все родители получили уведомление; запись видна в /review.' : ''}`;
 }
 
+async function notifyCheckpoint(actor, entry, status, before, buttons, footer = '') {
+  const balance = ledger().balance;
+  const delta = balance - before;
+  const effect = delta < 0 ? `Списано ${rub(-delta)}` : delta > 0 ? `Добавлено ${rub(delta)}` : 'Без изменения остатка';
+  const text = `№${entry.id} · Чекпойнт за ${entry.day}: ${entry.label}\n` +
+    `Статус: ${statusName(status)}\n${effect}\n` +
+    `Остаток к отработке: ${rub(balance)}${footer ? `\n${footer}` : ''}`;
+  await notify(family.filter(id => id !== actor), text, buttons);
+  return text;
+}
+
 async function review(actor, entry, accepted, note = '') {
   if (!['norm', 'checkpoint'].includes(entry.kind)) throw new Error('Эта запись не требует подтверждения.');
   const status = accepted ? 'accepted' : 'returned';
+  const before = ledger().balance;
   change(entry, actor, status, ['pending'], note);
-  const dog = accepted && isDogCheckpoint(entry);
-  const label = dog ? 'выполнено вовремя' : statusName(status);
-  await notify([LERA_ID], `№${entry.id} · ${entry.label}: ${label}${note ? ` — ${note}` : ''}.` +
-    (dog ? ' −200 ₽ к остатку.' : ''));
-  return `№${entry.id}: ${label}.${dog ? ` −200 ₽ к остатку. Сейчас остаток: ${rub(ledger().balance)}.` : ''}`;
+  if (entry.kind === 'checkpoint') return await notifyCheckpoint(actor, entry, status, before);
+  const label = statusName(status);
+  await notify([LERA_ID], `№${entry.id} · ${entry.label}: ${label}${note ? ` — ${note}` : ''}.`);
+  return `№${entry.id}: ${label}.`;
 }
 
 function parentOnly(role) {
@@ -598,17 +610,10 @@ async function handle(update) {
       }
       const dog = DOG_RULES.has(rule);
       const status = role === 'Лера' ? 'pending' : 'accepted';
+      const before = ledger().balance;
       change(entry, actor, status, ['assigned', 'returned'], '', entry.day);
-      if (role === 'Лера') {
-        await notify(parents, `Лера отметила чекпойнт за ${entry.day}: ${entry.label}`,
-          reviewButtons(entry.id, dog));
-        return await send(actor, `№${entry.id}: ${statusName(status)}.`);
-      }
-      const label = dog ? 'выполнено вовремя' : 'подтверждено';
-      await notify([LERA_ID], `Родитель подтвердил чекпойнт за ${entry.day}: ${entry.label} — ${label}.` +
-        (dog ? ' −200 ₽ к остатку.' : ''));
-      return await send(actor, `№${entry.id}: ${label}.` +
-        (dog ? ` −200 ₽ к остатку. Сейчас остаток: ${rub(ledger().balance)}.` : ''));
+      const buttons = role === 'Лера' ? reviewButtons(entry.id, dog) : undefined;
+      return await send(actor, await notifyCheckpoint(actor, entry, status, before, buttons));
     }
     if (action === 'cplate') {
       parentOnly(role);
@@ -617,36 +622,24 @@ async function handle(update) {
         throw new Error('Отметка «Выполнено с опозданием» доступна только для выгула собак.');
       }
       if (entry.day > today()) throw new Error('Эта отметка недоступна.');
+      const before = ledger().balance;
       change(entry, actor, 'late', ['assigned', 'returned', 'pending'], '', entry.day);
-      await notify([LERA_ID], `Выгул собак за ${entry.day}: выполнено с опозданием. −100 ₽ к остатку.`);
-      return await send(actor, `№${entry.id}: выполнено с опозданием. −100 ₽ к остатку. Сейчас остаток: ${rub(ledger().balance)}.`);
+      return await send(actor, await notifyCheckpoint(actor, entry, 'late', before));
     }
     if (['cpbad', 'cpskip', 'cpreset'].includes(action)) {
       parentOnly(role);
       const entry = getEntry(value);
       if (entry.kind !== 'checkpoint' || entry.day > today()) throw new Error('Эта отметка недоступна.');
-      const rule = checkpointRule(entry.id);
-      const dog = DOG_RULES.has(rule);
+      const dog = DOG_RULES.has(checkpointRule(entry.id));
       const status = action === 'cpbad' ? 'violated' : action === 'cpskip' ? 'skipped' : 'assigned';
       const allowed = action === 'cpreset'
         ? ['accepted', 'late', 'violated', 'skipped']
         : ['assigned', 'returned', 'pending'];
+      const before = ledger().balance;
       change(entry, actor, status, allowed);
-      if (status === 'assigned') {
-        await notify([LERA_ID], `Родитель исправил отметку чекпойнта за ${entry.day}: ${entry.label}. Снова ожидает выполнения.`);
-      } else {
-        const text = checkpointStatusName({ ...entry, status }, rule);
-        await notify([LERA_ID], `Чекпойнт за ${entry.day}: ${entry.label} — ${text}.`);
-      }
-      let response = `№${entry.id}: ${status === 'assigned' ? 'отметка сброшена' : checkpointStatusName({ ...entry, status }, rule)}.`;
-      if (action === 'cpreset') {
-        response += ` Денежная корректировка отменена. Сейчас остаток: ${rub(ledger().balance)}.`;
-      } else if (dog && action === 'cpbad') {
-        response += ` Сейчас остаток: ${rub(ledger().balance)}.`;
-      } else if (action === 'cpbad') {
-        response += ' Денежное нарушение при необходимости добавляется отдельно в разделе «Нарушения».';
-      }
-      return await send(actor, response);
+      const footer = action === 'cpbad' && !dog
+        ? 'Денежное нарушение при необходимости добавляется отдельно в разделе «Нарушения».' : '';
+      return await send(actor, await notifyCheckpoint(actor, entry, status, before, undefined, footer));
     }
     if (action === 'ok' || action === 'redo') {
       parentOnly(role);
