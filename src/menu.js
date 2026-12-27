@@ -10,6 +10,7 @@ export const forms = {
   rule: [name, amount],
   violation: [day, { prompt: 'Выберите вид нарушения.', type: 'rule' }, { prompt: 'Сколько случаев?', type: 'quantity' }],
   threshold: [amount],
+  normbad: [day],
   school: [{ prompt: 'Выберите день недели.', options: days.map((label, index) => [label, String(index + 1)]) }, clock],
   walk: [day, clock],
   undo: [{ prompt: 'Выберите запись для отмены.', type: 'undoEntry' }, { prompt: 'Укажите причину отмены.' }],
@@ -34,6 +35,7 @@ export function sections(role) {
       ['4 часа выполнены', 'view:norm'], ['Моя норма сегодня', 'view:normStatus'],
     ] : [
       ['Норма сегодня', 'view:normStatus'], ['На подтверждении', 'view:review:norm'],
+      ['Норма не выполнена (+1000 ₽)', 'form:normbad'],
       ...(role === 'Папа' ? [['Внести заработок', 'form:earn']] : []),
     ]],
     violations: ['Нарушения', [
