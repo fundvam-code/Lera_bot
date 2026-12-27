@@ -12,10 +12,9 @@ export const forms = {
   threshold: [amount],
   normbad: [day],
   school: [{ prompt: 'Выберите день недели.', options: days.map((label, index) => [label, String(index + 1)]) }, clock],
-  walk: [day, clock],
   undo: [{ prompt: 'Выберите запись для отмены.', type: 'undoEntry' }, { prompt: 'Укажите причину отмены.' }],
   return: [{ prompt: 'Выберите запись для доработки.', type: 'returnEntry' }, { prompt: 'Напишите, что нужно исправить.' }],
-  late: [{ prompt: 'О каком возвращении сообщить?', options: [['Из школы', 'школа'], ['С прогулки', 'прогулка']] }, clock],
+  late: [{ prompt: 'О каком возвращении сообщить?', options: [['Из школы', 'школа']] }, clock],
   stats: [{ ...day, prompt: 'Начало периода?' }, { ...day, prompt: 'Конец периода?' }],
 };
 
