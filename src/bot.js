@@ -34,7 +34,7 @@ db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS norm_per_day ON entries(day)
     WHERE kind = 'norm' AND status IN ('pending', 'accepted');
   CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS violations (name TEXT PRIMARY KEY, amount INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS violations (name TEXT PRIMARY KEY, amount INTEGER NOT NULL, warned INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL, actor TEXT NOT NULL,
     action TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -44,6 +44,9 @@ db.exec(`
     PRIMARY KEY (day, rule)
   );
 `);
+if (!db.prepare('PRAGMA table_info(violations)').all().some(column => column.name === 'warned')) {
+  db.exec('ALTER TABLE violations ADD COLUMN warned INTEGER NOT NULL DEFAULT 0');
+}
 
 function ensureCheckpoints(day) {
   for (const rule of checkpointRules(day)) {
@@ -174,7 +177,7 @@ function statusName(status) {
   return {
     assigned: 'назначено', pending: 'на подтверждении', accepted: 'подтверждено',
     returned: 'на доработке', cancelled: 'отменено', violated: 'нарушено',
-    skipped: 'сегодня не надо', late: 'выполнено с опозданием',
+    skipped: 'сегодня не надо', late: 'выполнено с опозданием', warning: 'предупреждение',
   }[status];
 }
 
@@ -509,9 +512,10 @@ async function command(update, actor, role, name, input) {
     }
     case 'rule':
       parentOnly(role);
-      db.prepare('INSERT INTO violations VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET amount = excluded.amount')
-        .run(required(a, '/rule НАЗВАНИЕ | СУММА').toLowerCase(), money(b));
-      return send(actor, `Настройка сохранена: ${a} — ${rub(money(b))} за случай.`);
+      const name = required(a, '/rule НАЗВАНИЕ | СУММА').toLowerCase();
+      db.prepare('INSERT INTO violations (name, amount, warned) VALUES (?, ?, 0) ON CONFLICT(name) DO UPDATE SET amount = excluded.amount')
+        .run(name, money(b));
+      return send(actor, `Настройка сохранена: ${name} — ${rub(money(b))} за случай. Первый раз будет предупреждение без списания.`);
     case 'rules': {
       parentOnly(role);
       const rules = db.prepare('SELECT * FROM violations ORDER BY name').all();
@@ -522,7 +526,8 @@ async function command(update, actor, role, name, input) {
         `Мытьё до 23:00: выполнено −${rub(WASH_ON_TIME)}, нарушение +${rub(WASH_VIOLATION)}\n` +
         `Норма асессора: не выполнена +${rub(NORM_PENALTY)}; выполнена — только отметка`;
       return send(actor, `Порог: ${rub(Number(setting('threshold') ?? 100000))}\n${builtin}\n` +
-        (rules.map(rule => `${rule.name}: ${rub(rule.amount)}`).join('\n') || 'Своих видов нарушений нет. Добавьте через /rule.'));
+        (rules.map(rule => `${rule.name}: ${rub(rule.amount)}${rule.warned ? '' : ' (первый раз — предупреждение)'}`).join('\n') ||
+          'Своих видов нарушений нет. Добавьте через /rule.'));
     }
     case 'violation': {
       parentOnly(role);
@@ -530,10 +535,21 @@ async function command(update, actor, role, name, input) {
       const rule = db.prepare('SELECT * FROM violations WHERE name = ?').get((b ?? '').toLowerCase());
       if (!rule) throw new Error('Вид нарушения не найден. Посмотрите /rules.');
       const quantity = number(c);
+      const total = rule.amount * quantity;
       const before = ledger().balance;
+      if (!rule.warned) {
+        const entry = add(update, actor, 'violation', a, rule.name, { amount: 0, quantity, status: 'warning' });
+        if (!entry) return send(actor, 'Запись уже сохранена.');
+        db.prepare('UPDATE violations SET warned = 1 WHERE name = ?').run(rule.name);
+        const notice = `№${entry.id} · ⚠️ Предупреждение: ${rule.name} за ${a} × ${quantity}\n` +
+          `В первый раз сумма не списывается. Со следующего раза за это нарушение будет +${rub(rule.amount)} за случай` +
+          ` (× ${quantity} = ${rub(total)}) к остатку к отработке.\n` +
+          `${effectText(ledger().balance - before)}\nОстаток к отработке: ${rub(ledger().balance)}`;
+        await notify(family.filter(id => id !== actor), notice);
+        return send(actor, `${notice}\n${report(a)}`);
+      }
       const entry = add(update, actor, 'violation', a, rule.name, { amount: rule.amount, quantity });
       if (!entry) return send(actor, 'Запись уже сохранена.');
-      const total = rule.amount * quantity;
       const balance = ledger().balance;
       const notice = `№${entry.id} · Нарушение за ${a}: ${rule.name} × ${quantity} · ${rub(total)}\n` +
         `${effectText(balance - before)}\nОстаток к отработке: ${rub(balance)}`;
@@ -779,6 +795,28 @@ async function handle(update) {
   }
 }
 
+async function warnExistingFirstViolations() {
+  for (const rule of db.prepare('SELECT name, amount FROM violations WHERE warned = 0').all()) {
+    const entry = db.prepare(`SELECT id, day FROM entries WHERE kind = 'violation' AND label = ?
+      AND status = 'accepted' ORDER BY id LIMIT 1`).get(rule.name);
+    if (!entry) continue;
+    db.exec('BEGIN');
+    try {
+      db.prepare("UPDATE entries SET status = 'warning', amount = 0 WHERE id = ?").run(entry.id);
+      db.prepare('UPDATE violations SET warned = 1 WHERE name = ?').run(rule.name);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    const notice = `№${entry.id} · ⚠️ Предупреждение: ${rule.name} за ${entry.day}\n` +
+      'В первый раз сумма не списывается, прежняя запись переведена в предупреждение. ' +
+      `Со следующего раза за это нарушение будет +${rub(rule.amount)} за случай к остатку к отработке.\n` +
+      `Остаток к отработке: ${rub(ledger().balance)}`;
+    await notify(family, notice);
+  }
+}
+
 let lastAutoFineDay = null;
 
 async function autoFineNorm() {
@@ -806,6 +844,7 @@ async function main() {
     ensureCheckpoints(row.day);
   }
   ensureCheckpoints(today());
+  await warnExistingFirstViolations();
   let offset = Number(setting('update_offset') ?? 0);
   for (;;) {
     try {
