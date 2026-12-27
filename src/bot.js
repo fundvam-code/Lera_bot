@@ -13,8 +13,11 @@ if (members.some(([id]) => !/^\d+$/.test(id)) || roles.size !== members.length) 
 if (roles.size < 3) console.log(`Настроено аккаунтов: ${roles.size} из 3. Остальные могут узнать свой ID командой /id.`);
 const parents = [MOM_ID, DAD_ID].filter(Boolean);
 const family = [LERA_ID, ...parents];
+const ARRIVAL_ON_TIME = 20_000;
+const ARRIVAL_LATE = 50_000;
 const formatter = new Intl.DateTimeFormat('sv-SE', { timeZone: TIME_ZONE, dateStyle: 'short', timeStyle: 'short' });
-const rub = value => `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(value / 100)} ₽`;
+const rub = value => `${value < 0 ? '−' : ''}${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(Math.abs(value) / 100)} ₽`;
+const effectText = delta => delta < 0 ? `Списано ${rub(-delta)}` : delta > 0 ? `Добавлено ${rub(delta)}` : 'Без изменения остатка';
 const today = () => formatter.format(new Date()).slice(0, 10);
 const clock = () => formatter.format(new Date()).slice(-5);
 const weekday = day => new Date(`${day}T12:00:00Z`).getUTCDay() || 7;
@@ -150,7 +153,12 @@ function ledger() {
   const dogEffects = dogEntries.map(row => row.status === 'violated'
     ? { kind: 'violation', day: row.day, amount: DOG_VIOLATION, quantity: 1 }
     : { kind: 'reward', day: row.day, amount: row.status === 'accepted' ? DOG_ON_TIME : DOG_LATE, quantity: 1 });
-  return calculate([...regular, ...dogEffects], Number(setting('threshold') ?? 100000));
+  const arrivals = db.prepare(`SELECT coalesce(completed_day, day) AS day, amount
+    FROM entries WHERE status = 'accepted' AND kind = 'arrival' AND amount <> 0`).all();
+  const arrivalEffects = arrivals.map(row => row.amount > 0
+    ? { kind: 'violation', day: row.day, amount: row.amount, quantity: 1 }
+    : { kind: 'reward', day: row.day, amount: -row.amount, quantity: 1 });
+  return calculate([...regular, ...dogEffects, ...arrivalEffects], Number(setting('threshold') ?? 100000));
 }
 
 function statusName(status) {
@@ -298,7 +306,7 @@ async function submit(actor, entry) {
 async function notifyCheckpoint(actor, entry, status, before, buttons, footer = '') {
   const balance = ledger().balance;
   const delta = balance - before;
-  const effect = delta < 0 ? `Списано ${rub(-delta)}` : delta > 0 ? `Добавлено ${rub(delta)}` : 'Без изменения остатка';
+  const effect = effectText(delta);
   const text = `№${entry.id} · Чекпойнт за ${entry.day}: ${entry.label}\n` +
     `Статус: ${statusName(status)}\n${effect}\n` +
     `Остаток к отработке: ${rub(balance)}${footer ? `\n${footer}` : ''}`;
@@ -356,7 +364,7 @@ async function markNorm(update, actor) {
 
 function help(role) {
   const common = '/start — сводка и кнопки\n/history — последние записи\n/stats [с даты | по дату] — статистика';
-  if (role === 'Лера') return `${common}\n/norm — 4 часа выполнены\n/home школа или прогулка — я дома\n/late школа | 18:30 — задерживаюсь`;
+  if (role === 'Лера') return `${common}\n/norm — 4 часа выполнены\n/home школа или прогулка — я дома (вовремя −200 ₽, позже +500 ₽)\n/late школа | 18:30 — задерживаюсь (+500 ₽)`;
   return `${common}\n/review — записи на подтверждение\n` +
     '/rule НАЗВАНИЕ | СУММА — добавить или изменить вид нарушения\n/rules — список нарушений\n' +
     '/violation ДАТА | НАЗВАНИЕ | КОЛИЧЕСТВО\n/threshold СУММА — дневной порог\n' +
@@ -450,8 +458,11 @@ async function command(update, actor, role, name, input) {
     case 'rules': {
       parentOnly(role);
       const rules = db.prepare('SELECT * FROM violations ORDER BY name').all();
-      return send(actor, `Порог: ${rub(Number(setting('threshold') ?? 100000))}\n` +
-        (rules.map(rule => `${rule.name}: ${rub(rule.amount)}`).join('\n') || 'Список пуст. Добавьте вид через /rule.'));
+      const builtin = 'Встроенные правила:\n' +
+        `Выгул собак: вовремя −${rub(DOG_ON_TIME)}, с опозданием −${rub(DOG_LATE)}, нарушение +${rub(DOG_VIOLATION)}\n` +
+        `Возвращение домой: вовремя −${rub(ARRIVAL_ON_TIME)}, опоздание +${rub(ARRIVAL_LATE)}`;
+      return send(actor, `Порог: ${rub(Number(setting('threshold') ?? 100000))}\n${builtin}\n` +
+        (rules.map(rule => `${rule.name}: ${rub(rule.amount)}`).join('\n') || 'Своих видов нарушений нет. Добавьте через /rule.'));
     }
     case 'violation': {
       parentOnly(role);
@@ -481,12 +492,24 @@ async function command(update, actor, role, name, input) {
       if (!['школа', 'прогулка'].includes(a)) throw new Error('Укажите «школа» или «прогулка».');
       const expected = planned(a, day);
       const actual = name === 'home' ? clock() : time(b);
+      const late = name === 'late' || Boolean(expected && actual > expected);
+      let effect = name === 'late' ? ARRIVAL_LATE : expected ? (late ? ARRIVAL_LATE : -ARRIVAL_ON_TIME) : 0;
+      let outcome = name === 'late' ? 'опоздание' : !expected ? 'время возвращения не задано' : late ? 'опоздание' : 'вовремя';
+      const scored = db.prepare(`SELECT id FROM entries WHERE kind = 'arrival' AND status = 'accepted'
+        AND day = ? AND amount <> 0 AND label LIKE ?`).get(day, `${a}: %`);
+      if (scored && effect !== 0) {
+        effect = 0;
+        outcome += ' (денежная запись за это возвращение уже есть)';
+      }
       const text = `${a}: ${name === 'home' ? 'Лера дома в' : 'Лера задерживается до'} ${actual}` +
-        (expected ? ` (договорились на ${expected})` : '');
-      const entry = add(update, actor, 'arrival', day, text);
+        (expected ? ` (договорились на ${expected})` : '') + ` — ${outcome}`;
+      const before = ledger().balance;
+      const entry = add(update, actor, 'arrival', day, text, { amount: effect });
       if (!entry) return;
-      const misses = await notify(parents, text);
-      return send(actor, misses ? 'Отметка записана. Не все родители получили уведомление.' : 'Отметка записана и отправлена родителям.');
+      const balance = ledger().balance;
+      const notice = `${text}\n${effectText(balance - before)}\nОстаток к отработке: ${rub(balance)}`;
+      const misses = await notify(family.filter(id => id !== actor), notice);
+      return send(actor, notice + (misses ? '\nНе все родители получили уведомление.' : ''));
     }
     case 'return':
       parentOnly(role);
@@ -520,8 +543,11 @@ async function command(update, actor, role, name, input) {
         FROM entries INNER JOIN daily_checkpoints ON daily_checkpoints.entry_id = entries.id
         WHERE daily_checkpoints.rule IN ('dog', 'dog_morning') AND entries.status = 'violated'
           AND entries.day BETWEEN ? AND ? GROUP BY entries.label`).all(DOG_VIOLATION, from, to);
+      const lateArrivals = db.prepare(`SELECT 'Опоздание домой' AS label, count(*) AS quantity, sum(amount) AS amount
+        FROM entries WHERE kind = 'arrival' AND status = 'accepted' AND amount > 0
+          AND day BETWEEN ? AND ? GROUP BY 'Опоздание домой'`).all(from, to);
       const byLabel = new Map();
-      for (const row of [...regular, ...dog]) {
+      for (const row of [...regular, ...dog, ...lateArrivals]) {
         const item = byLabel.get(row.label) ?? { label: row.label, quantity: 0, amount: 0 };
         item.quantity += row.quantity;
         item.amount += row.amount;
