@@ -530,8 +530,15 @@ async function command(update, actor, role, name, input) {
       const rule = db.prepare('SELECT * FROM violations WHERE name = ?').get((b ?? '').toLowerCase());
       if (!rule) throw new Error('Вид нарушения не найден. Посмотрите /rules.');
       const quantity = number(c);
+      const before = ledger().balance;
       const entry = add(update, actor, 'violation', a, rule.name, { amount: rule.amount, quantity });
-      return send(actor, entry ? `№${entry.id}: ${rule.name} × ${quantity} = ${rub(rule.amount * quantity)}.\n${report(a)}` : 'Запись уже сохранена.');
+      if (!entry) return send(actor, 'Запись уже сохранена.');
+      const total = rule.amount * quantity;
+      const balance = ledger().balance;
+      const notice = `№${entry.id} · Нарушение за ${a}: ${rule.name} × ${quantity} · ${rub(total)}\n` +
+        `${effectText(balance - before)}\nОстаток к отработке: ${rub(balance)}`;
+      await notify(family.filter(id => id !== actor), notice);
+      return send(actor, `${notice}\n${report(a)}`);
     }
     case 'threshold':
       parentOnly(role);
@@ -576,9 +583,15 @@ async function command(update, actor, role, name, input) {
       parentOnly(role);
       const entry = getEntry(a);
       if (entry.kind === 'earnings' && role !== 'Папа') throw new Error('Заработок исправляет папа.');
+      const reason = required(b, '/undo НОМЕР | ПРИЧИНА');
       const allowed = entry.kind === 'norm' && entry.status === 'violated' ? ['accepted', 'violated'] : ['accepted'];
-      change(entry, actor, 'cancelled', allowed, required(b, '/undo НОМЕР | ПРИЧИНА'));
-      return send(actor, `№${entry.id} отменена. Итоги пересчитаны.`);
+      const before = ledger().balance;
+      change(entry, actor, 'cancelled', allowed, reason);
+      const balance = ledger().balance;
+      const notice = `№${entry.id} · ${entry.label}: отменено — ${reason}\n` +
+        `${effectText(balance - before)}\nОстаток к отработке: ${rub(balance)}`;
+      await notify(family.filter(id => id !== actor), notice);
+      return send(actor, notice);
     }
     case 'history': {
       const rows = db.prepare(`SELECT entries.*, (SELECT rule FROM daily_checkpoints WHERE entry_id = entries.id) AS rule,
