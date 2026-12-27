@@ -427,6 +427,23 @@ async function command(update, actor, role, name, input) {
         }
         await send(actor, `№${entry.id} · ${entry.label}\n${entry.body}\n${checkpointStatusName(entry, rule)}`, buttons.length ? buttons : undefined);
       }
+      const balance = ledger().balance;
+      const arrivals = db.prepare("SELECT label, amount FROM entries WHERE kind = 'arrival' AND status = 'accepted' AND day = ? ORDER BY id").all(selected);
+      for (const kind of ['школа', 'прогулка']) {
+        const expected = planned(kind, selected);
+        const own = arrivals.filter(row => row.label.startsWith(`${kind}:`));
+        const scored = own.find(row => row.amount !== 0);
+        const state = scored
+          ? scored.amount > 0 ? 'опоздание (+500 ₽ к остатку)' : 'вовремя (−200 ₽ к остатку)'
+          : 'ещё не отмечено';
+        const buttons = role === 'Лера' && selected === day ? [[
+          button(kind === 'школа' ? 'Дома из школы' : 'Дома с прогулки', `arrhome:${kind}`),
+          button('Задерживаюсь', `arrlate:${kind}`),
+        ]] : undefined;
+        await send(actor, `Приход домой вовремя · ${kind} за ${selected}\n` +
+          `Договорились: ${expected ?? 'не задано'}\n${state}\n` +
+          `Остаток к отработке: ${rub(balance)}`, buttons);
+      }
       return;
     }
     case 'schedule':
@@ -719,6 +736,18 @@ async function handle(update) {
       const entry = getEntry(value);
       if (entry.kind === 'chore') throw new Error('Денежные домашние задания отключены.');
       return await send(actor, await review(actor, entry, action === 'ok'));
+    }
+    if (action === 'arrhome') {
+      leraOnly(role);
+      if (!['школа', 'прогулка'].includes(value)) throw new Error('Укажите «школа» или «прогулка».');
+      return await send(actor, await command(update.update_id, actor, role, 'home', value));
+    }
+    if (action === 'arrlate') {
+      leraOnly(role);
+      if (!['школа', 'прогулка'].includes(value)) throw new Error('Укажите «школа» или «прогулка».');
+      const data = { name: 'late', section: 'checkpoints', version: update.update_id, values: [value], page: 0 };
+      saveDraft(actor, data);
+      return await askField(actor, data);
     }
     if (['norm', 'home', 'review', 'rules', 'tasks', 'help'].includes(action)) {
       return await command(update.update_id, actor, role, action, value ?? '');
