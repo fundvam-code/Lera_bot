@@ -728,6 +728,24 @@ async function handle(update) {
   }
 }
 
+let lastAutoFineDay = null;
+
+async function autoFineNorm() {
+  const now = today();
+  if (clock() < '08:00' || lastAutoFineDay === now) return;
+  lastAutoFineDay = now;
+  const target = previousDay(now);
+  if (weekday(target) > 5) return;
+  const existing = db.prepare('SELECT id FROM entries WHERE kind = ? AND day = ?').get('norm', target);
+  if (existing) return;
+  const before = ledger().balance;
+  const label = '4 часа работы асессором до 23:00';
+  const entry = add(0, 'system', 'norm', target, label, { status: 'violated' });
+  if (!entry) return;
+  await notifyStatus('system', { ...entry, kind: 'norm', day: target, label }, 'violated', before, undefined,
+    'Штраф начислен автоматически в 08:00: норма не была отмечена.');
+}
+
 async function main() {
   const bot = await api('getMe');
   const webhook = await api('getWebhookInfo');
@@ -736,6 +754,7 @@ async function main() {
   let offset = Number(setting('update_offset') ?? 0);
   for (;;) {
     try {
+      await autoFineNorm();
       ensureCheckpoints(today());
       const updates = await api('getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query'] }, 35_000);
       for (const update of updates) {
