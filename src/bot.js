@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { calculate, money } from './accounting.js';
 import { forms, sections } from './menu.js';
-import { checkpointRules, MONEY_RULES, DOG_ON_TIME, DOG_LATE, DOG_VIOLATION, WALK_ON_TIME, WALK_VIOLATION } from './checkpoints.js';
+import { checkpointRules, MONEY_RULES, DOG_ON_TIME, DOG_LATE, DOG_VIOLATION, WALK_ON_TIME, WALK_VIOLATION, WASH_ON_TIME, WASH_VIOLATION } from './checkpoints.js';
 
 const { BOT_TOKEN, LERA_ID, MOM_ID, DAD_ID, TIME_ZONE = 'Europe/Moscow' } = process.env;
 if (!/^\d+:[\w-]+$/.test(BOT_TOKEN ?? '')) throw new Error('Заполните BOT_TOKEN в .env.');
@@ -328,8 +328,7 @@ async function notifyStatus(actor, entry, status, before, buttons, footer = '') 
   const delta = balance - before;
   const kind = entry.kind === 'norm' ? 'Норма' : 'Чекпойнт';
   const label = entry.kind === 'norm' ? normStatusName(status)
-    : entry.kind === 'checkpoint' && status === 'violated' &&
-      MONEY_RULES[checkpointRule(entry.id)] && !MONEY_RULES[checkpointRule(entry.id)].late
+    : entry.kind === 'checkpoint' && status === 'violated' && checkpointRule(entry.id) === 'walk_home'
       ? 'не выполнено' : statusName(status);
   const text = `№${entry.id} · ${kind} за ${entry.day}: ${entry.label}\n` +
     `Статус: ${label}\n${effectText(delta)}\n` +
@@ -430,7 +429,7 @@ async function command(update, actor, role, name, input) {
           buttons.push(...reviewButtons(entry.id, { late }));
         }
         if (role !== 'Лера' && ['assigned', 'returned', 'pending'].includes(entry.status)) {
-          buttons.push([button(money && !late ? 'Не выполнено' : 'Нарушено', `cpbad:${entry.id}`),
+          buttons.push([button(rule === 'walk_home' ? 'Не выполнено' : 'Нарушено', `cpbad:${entry.id}`),
             button('Сегодня не надо', `cpskip:${entry.id}`)]);
         }
         if (role !== 'Лера' && ['accepted', 'late', 'violated', 'skipped'].includes(entry.status)) {
@@ -520,6 +519,7 @@ async function command(update, actor, role, name, input) {
         `Выгул собак: вовремя −${rub(DOG_ON_TIME)}, с опозданием −${rub(DOG_LATE)}, нарушение +${rub(DOG_VIOLATION)}\n` +
         `Приход из школы: вовремя −${rub(ARRIVAL_ON_TIME)}, опоздание +${rub(ARRIVAL_LATE)}\n` +
         `Приход с прогулки: выполнено −${rub(WALK_ON_TIME)}, не выполнено +${rub(WALK_VIOLATION)}\n` +
+        `Мытьё до 23:00: выполнено −${rub(WASH_ON_TIME)}, нарушение +${rub(WASH_VIOLATION)}\n` +
         `Норма асессора: не выполнена +${rub(NORM_PENALTY)}; выполнена — только отметка`;
       return send(actor, `Порог: ${rub(Number(setting('threshold') ?? 100000))}\n${builtin}\n` +
         (rules.map(rule => `${rule.name}: ${rub(rule.amount)}`).join('\n') || 'Своих видов нарушений нет. Добавьте через /rule.'));
