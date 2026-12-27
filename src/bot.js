@@ -751,6 +751,10 @@ async function main() {
   const webhook = await api('getWebhookInfo');
   if (webhook.url) throw new Error('У бота уже настроен webhook. Локальный запуск остановлен.');
   console.log(`Запущен @${bot.username}.`);
+  for (const row of db.prepare('SELECT DISTINCT day FROM daily_checkpoints ORDER BY day').all()) {
+    ensureCheckpoints(row.day);
+  }
+  ensureCheckpoints(today());
   let offset = Number(setting('update_offset') ?? 0);
   for (;;) {
     try {

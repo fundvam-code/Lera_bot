@@ -11,9 +11,7 @@ export function checkpointRules(day) {
     { key: 'wash', label: 'Помыться до 23:00', details: 'Закончить мыться не позднее 23:00.' },
     { key: 'phone', label: 'Не разговаривать по телефону после 00:00', details: 'За ночь после указанной даты. При необходимости родитель отмечает нарушение утром.' },
   ];
-  if (weekday >= 1 && weekday <= 5) {
-    result.push({ key: 'dog', label: 'Вечерний выгул собак', details: `Выгул с 20:00 до 21:00. ${DOG_DETAILS}` });
-  }
+  result.push({ key: 'dog', label: 'Вечерний выгул собак', details: `Выгул с 20:00 до 21:00. ${DOG_DETAILS}` });
   if (weekday === 6) {
     result.push({ key: 'dog_morning', label: 'Субботний утренний выгул', details: `Дополнительная прогулка утром; точное время не задано. ${DOG_DETAILS}` });
   }
